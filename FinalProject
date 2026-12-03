@@ -1,0 +1,1170 @@
+import datetime
+
+import matplotlib.pyplot import plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+
+st.set_page_config(
+    page_title="Stock Trend & Portfolio Dashboard",
+    layout="wide",
+)
+
+st.title("Final Project: Stock Trend Analysis and Portfolio Performance Dashboard")
+st.caption(
+    "Historical data is retrieved from Yahoo Finance. "
+    "This app is for educational purposes only."
+)
+
+# ---------------------------------------------------------------------------
+# General configuration
+# ---------------------------------------------------------------------------
+
+BENCHMARK_TICKER = "SPY"
+
+DEFAULT_PORTFOLIO = {
+    "AMZN": 0.25,
+    "BAC": 0.15,
+    "MO": 0.10,
+    "GOOG": 0.20,
+    "AAPL": 0.30,
+}
+
+TRADING_DAYS = 252
+
+
+# ---------------------------------------------------------------------------
+# Shared helper functions
+# ---------------------------------------------------------------------------
+
+@st.cache_data(ttl=3600)
+def download_stock_data(ticker, period=None, start=None, end=None):
+    if period is not None:
+        data = yf.download(
+            ticker,
+            period=period,
+            auto_adjust=True,
+            progress=False,
+        )
+    else:
+        data = yf.download(
+            ticker,
+            start=start,
+            end=end,
+            auto_adjust=True,
+            progress=False,
+        )
+
+    if data is None or data.empty:
+        return pd.DataFrame()
+
+    return data
+
+
+def extract_close_price(data, ticker=None):
+    """Safely extract Close prices as a Series from yfinance output."""
+    if data is None or data.empty:
+        return pd.Series(dtype=float)
+
+    if "Close" not in data.columns:
+        return pd.Series(dtype=float)
+
+    close = data["Close"]
+
+    if isinstance(close, pd.DataFrame):
+        if ticker is not None and ticker in close.columns:
+            close = close[ticker]
+        else:
+            close = close.iloc[:, 0]
+    else:
+        close = close.squeeze()
+
+    close = pd.Series(close).dropna()
+    close.index = pd.to_datetime(close.index)
+
+    return close
+
+
+@st.cache_data(ttl=3600)
+def download_close_series(ticker, period=None, start=None, end=None):
+    data = download_stock_data(
+        ticker,
+        period=period,
+        start=start,
+        end=end,
+    )
+    return extract_close_price(data, ticker)
+
+
+@st.cache_data(ttl=3600)
+def download_multiple_close_prices(
+    tickers,
+    start,
+    end,
+):
+    data = yf.download(
+        tickers,
+        start=start,
+        end=end,
+        auto_adjust=True,
+        progress=False,
+    )
+
+    if data is None or data.empty:
+        return pd.DataFrame()
+
+    if "Close" not in data.columns:
+        return pd.DataFrame()
+
+    close = data["Close"]
+
+    if isinstance(close, pd.Series):
+        ticker = tickers[0]
+        close = close.to_frame(name=ticker)
+
+    close = close.reindex(columns=tickers)
+    close = close.dropna(how="all")
+
+    return close
+
+
+def calculate_moving_average_trend(price, ma20, ma50):
+    if pd.isna(ma20) or pd.isna(ma50):
+        return "Insufficient Data"
+
+    if price > ma20 > ma50:
+        return "Strong Uptrend"
+    elif price < ma20 < ma50:
+        return "Strong Downtrend"
+    else:
+        return "Mixed Trend"
+
+
+def calculate_wilder_rsi(price, period=14):
+    """Calculate RSI using Wilder's smoothing method."""
+    if len(price) < period + 2:
+        return pd.Series(index=price.index, dtype=float)
+
+    delta = price.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = pd.Series(np.nan, index=price.index)
+    avg_loss = pd.Series(np.nan, index=price.index)
+
+    avg_gain.iloc[period] = gain.iloc[1:period + 1].mean()
+    avg_loss.iloc[period] = loss.iloc[1:period + 1].mean()
+
+    for i in range(period + 1, len(price)):
+        avg_gain.iloc[i] = (
+            avg_gain.iloc[i - 1] * (period - 1) + gain.iloc[i]
+        ) / period
+
+        avg_loss.iloc[i] = (
+            avg_loss.iloc[i - 1] * (period - 1) + loss.iloc[i]
+        ) / period
+
+    rs = avg_gain / avg_loss
+    rsi = 100 - (100 / (1 + rs))
+
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100)
+    rsi = rsi.mask((avg_gain == 0) & (avg_loss > 0), 0)
+    rsi = rsi.mask((avg_gain == 0) & (avg_loss == 0), 50)
+
+    return rsi
+
+
+def classify_rsi(latest_rsi):
+    if pd.isna(latest_rsi):
+        return "Insufficient Data"
+
+    if latest_rsi > 70:
+        return "Overbought"
+    elif latest_rsi < 30:
+        return "Oversold"
+    else:
+        return "Neutral"
+
+
+def calculate_annualized_volatility(price, window=20):
+    daily_returns = price.pct_change()
+    rolling_std = daily_returns.rolling(window=window).std()
+    return rolling_std * np.sqrt(TRADING_DAYS)
+
+
+def classify_volatility(latest_volatility):
+    if pd.isna(latest_volatility):
+        return "Insufficient Data"
+
+    if latest_volatility > 40:
+        return "High"
+    elif latest_volatility > 25:
+        return "Medium"
+    else:
+        return "Low"
+
+
+def calculate_recommendation(trend, rsi_status):
+    if trend == "Strong Uptrend" and rsi_status != "Overbought":
+        return "Buy"
+    elif trend == "Strong Downtrend" or rsi_status == "Overbought":
+        return "Sell"
+    else:
+        return "Hold"
+
+
+def recommendation_reason(recommendation):
+    if recommendation == "Buy":
+        return (
+            "The stock is in a strong uptrend and is not currently "
+            "overbought, according to the combined indicator rules."
+        )
+    elif recommendation == "Sell":
+        return (
+            "High risk is detected due to either a strong downtrend "
+            "or an overbought RSI condition."
+        )
+    else:
+        return (
+            "The indicators are mixed or neutral, suggesting that "
+            "it may be best to wait for a clearer trend."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Sidebar navigation
+# ---------------------------------------------------------------------------
+
+st.sidebar.header("Dashboard Controls")
+
+section = st.sidebar.radio(
+    "Select section",
+    [
+        "Part 1: Individual Stock",
+        "Part 2: Portfolio Dashboard",
+    ],
+)
+
+
+# ===========================================================================
+# PART 1: INDIVIDUAL STOCK ANALYSIS
+# ===========================================================================
+
+if section == "Part 1: Individual Stock":
+
+    st.header("Part 1: Individual Stock Analysis")
+
+    with st.sidebar:
+        ticker = st.text_input(
+            "Stock ticker",
+            value="BAC",
+            help="Enter a Yahoo Finance ticker, such as BAC, AAPL, or MSFT.",
+        ).upper().strip()
+
+        history_period = st.selectbox(
+            "Short-term price history",
+            options=["3mo", "6mo", "1y", "2y", "5y"],
+            index=1,
+        )
+
+    if not ticker:
+        st.warning("Enter a ticker symbol to begin.")
+    else:
+        with st.spinner(f"Downloading {ticker} data..."):
+            six_month_data = download_stock_data(
+                ticker,
+                period=history_period,
+            )
+
+            long_term_price = download_close_series(
+                ticker,
+                start="2022-01-01",
+            )
+
+        if six_month_data.empty:
+            st.error(
+                f"Could not find historical data for {ticker}. "
+                "Verify the ticker symbol and try again."
+            )
+        else:
+            close_short = extract_close_price(
+                six_month_data,
+                ticker,
+            )
+
+            if close_short.empty:
+                st.error(f"No Close-price data was returned for {ticker}.")
+            else:
+                ma5 = close_short.rolling(5).mean()
+                ma20 = close_short.rolling(20).mean()
+                ma50 = close_short.rolling(50).mean()
+                ma100 = close_short.rolling(100).mean()
+
+                current_price = float(close_short.iloc[-1])
+                current_ma20 = float(ma20.iloc[-1])
+                current_ma50 = float(ma50.iloc[-1])
+
+                trend = calculate_moving_average_trend(
+                    current_price,
+                    current_ma20,
+                    current_ma50,
+                )
+
+                # -------------------------------------------------------
+                # Price trajectory
+                # -------------------------------------------------------
+
+                st.subheader("1. Price Trajectory")
+
+                fig, ax = plt.subplots(figsize=(12, 5))
+                ax.plot(
+                    close_short.index,
+                    close_short,
+                    label="Close",
+                    linewidth=1.5,
+                )
+                ax.set_title(f"{ticker} Price Trajectory")
+                ax.set_xlabel("Date")
+                ax.set_ylabel("Price ($)")
+                ax.legend()
+                ax.grid(True, linestyle="--", alpha=0.35)
+                st.pyplot(fig)
+                plt.close(fig)
+
+                # -------------------------------------------------------
+                # Moving averages
+                # -------------------------------------------------------
+
+                st.subheader("2. Moving Averages")
+
+                fig, ax = plt.subplots(figsize=(12, 6))
+                ax.plot(
+                    close_short.index,
+                    close_short,
+                    label="Price",
+                    linewidth=1.5,
+                )
+                ax.plot(close_short.index, ma5, label="MA5")
+                ax.plot(close_short.index, ma20, label="MA20")
+                ax.plot(close_short.index, ma50, label="MA50")
+                ax.plot(close_short.index, ma100, label="MA100")
+                ax.set_title(
+                    "Moving Averages vs Price With Golden Cross"
+                )
+                ax.set_xlabel("Date")
+                ax.set_ylabel("Price ($)")
+                ax.legend()
+                ax.grid(True, linestyle="--", alpha=0.35)
+                st.pyplot(fig)
+                plt.close(fig)
+
+                st.caption(
+                    "Golden Cross: the 50-day moving average crosses "
+                    "above the 100-day moving average."
+                )
+
+                trend_col1, trend_col2, trend_col3 = st.columns(3)
+                trend_col1.metric(
+                    "Latest Date",
+                    close_short.index[-1].strftime("%Y-%m-%d"),
+                )
+                trend_col2.metric(
+                    "20-Day MA",
+                    f"${current_ma20:.2f}",
+                )
+                trend_col3.metric(
+                    "50-Day MA",
+                    f"${current_ma50:.2f}",
+                )
+
+                st.write(f"**Current Price:** ${current_price:.2f}")
+                st.write(f"**Identified Trend:** {trend}")
+
+                # -------------------------------------------------------
+                # RSI
+                # -------------------------------------------------------
+
+                st.subheader("3. Relative Strength Index (RSI)")
+
+                if long_term_price.empty:
+                    st.error(
+                        f"Could not download the long-term price history "
+                        f"needed for RSI calculations for {ticker}."
+                    )
+                    rsi_status = "Insufficient Data"
+                    latest_rsi = np.nan
+                else:
+                    rsi = calculate_wilder_rsi(
+                        long_term_price,
+                        period=14,
+                    )
+                    annualized_volatility = calculate_annualized_volatility(
+                        long_term_price,
+                        window=20,
+                    )
+
+                    latest_rsi = float(rsi.iloc[-1])
+
+                    if pd.isna(latest_rsi):
+                        rsi_status = "Insufficient Data"
+                    else:
+                        rsi_status = classify_rsi(latest_rsi)
+
+                    fig, axes = plt.subplots(
+                        2,
+                        1,
+                        figsize=(12, 8),
+                        sharex=True,
+                        gridspec_kw={"height_ratios": [2, 1]},
+                    )
+
+                    axes[0].plot(
+                        long_term_price,
+                        label=f"{ticker} Price",
+                    )
+                    axes[0].set_title(f"{ticker} Stock Price")
+                    axes[0].set_ylabel("Price ($)")
+                    axes[0].legend()
+                    axes[0].grid(True, linestyle="--", alpha=0.35)
+
+                    axes[1].plot(
+                        rsi,
+                        label="RSI (14)",
+                        color="purple",
+                    )
+                    axes[1].axhline(
+                        70,
+                        color="red",
+                        linestyle="--",
+                        label="Overbought (70)",
+                    )
+                    axes[1].axhline(
+                        30,
+                        color="green",
+                        linestyle="--",
+                        label="Oversold (30)",
+                    )
+                    axes[1].axhline(
+                        50,
+                        color="gray",
+                        linestyle=":",
+                    )
+                    axes[1].set_ylim(0, 100)
+                    axes[1].set_ylabel("RSI")
+                    axes[1].set_xlabel("Date")
+                    axes[1].legend()
+                    axes[1].grid(True, linestyle="--", alpha=0.35)
+
+                    plt.tight_layout()
+                    st.pyplot(fig)
+                    plt.close(fig)
+
+                    rsi_col1, rsi_col2 = st.columns(2)
+                    rsi_col1.metric(
+                        "Latest Date",
+                        rsi.index[-1].strftime("%Y-%m-%d"),
+                    )
+
+                    if pd.isna(latest_rsi):
+                        rsi_col2.metric("Latest RSI (14)", "N/A")
+                        st.write("**RSI Interpretation:** Insufficient Data")
+                    else:
+                        rsi_col2.metric(
+                            "Latest RSI (14)",
+                            f"{latest_rsi:.2f}",
+                        )
+                        st.write(
+                            f"**RSI Interpretation:** {rsi_status}"
+                        )
+
+                # -------------------------------------------------------
+                # Annualized volatility
+                # -------------------------------------------------------
+
+                st.subheader("4. 20-Day Annualized Volatility")
+
+                if long_term_price.empty:
+                    st.error(
+                        "No price history is available to calculate "
+                        "annualized volatility."
+                    )
+                    latest_vol_pct = np.nan
+                    vol_class = "Insufficient Data"
+                else:
+                    if "annualized_volatility" not in locals():
+                        annualized_volatility = calculate_annualized_volatility(
+                            long_term_price,
+                            window=20,
+                        )
+
+                    latest_vol_pct = (
+                        float(annualized_volatility.iloc[-1]) * 100
+                    )
+
+                    fig, ax = plt.subplots(figsize=(12, 5))
+
+                    if pd.isna(latest_vol_pct):
+                        ax.text(
+                            0.5,
+                            0.5,
+                            "Insufficient volatility data",
+                            ha="center",
+                            va="center",
+                            transform=ax.transAxes,
+                        )
+                        vol_class = "Insufficient Data"
+                    else:
+                        ax.plot(
+                            annualized_volatility.index,
+                            annualized_volatility * 100,
+                            label="20-day Annualized Volatility",
+                            color="orange",
+                        )
+                        ax.set_title(
+                            f"{ticker} 20-Day Annualized Volatility "
+                            "Over Time"
+                        )
+                        ax.set_ylabel("Volatility (%)")
+                        ax.set_xlabel("Date")
+                        ax.legend()
+                        ax.grid(
+                            True,
+                            linestyle="--",
+                            alpha=0.5,
+                        )
+                        vol_class = classify_volatility(
+                            latest_vol_pct
+                        )
+
+                    st.pyplot(fig)
+                    plt.close(fig)
+
+                    vol_col1, vol_col2 = st.columns(2)
+                    vol_col1.metric(
+                        "Latest Date",
+                        annualized_volatility.index[-1].strftime(
+                            "%Y-%m-%d"
+                        ),
+                    )
+
+                    if pd.isna(latest_vol_pct):
+                        vol_col2.metric(
+                            "Latest 20-Day Volatility",
+                            "N/A",
+                        )
+                        st.write(
+                            "**Volatility Classification:** "
+                            "Insufficient Data"
+                        )
+                    else:
+                        vol_col2.metric(
+                            "Latest 20-Day Volatility",
+                            f"{latest_vol_pct:.2f}%",
+                        )
+                        st.write(
+                            f"**Volatility Classification:** {vol_class}"
+                        )
+
+                # -------------------------------------------------------
+                # Combined recommendation
+                # -------------------------------------------------------
+
+                st.subheader("5. Combined Trading Recommendation")
+
+                st.markdown("### === Summary of Indicators ===")
+                summary_col1, summary_col2, summary_col3 = st.columns(3)
+                summary_col1.metric("Stock Trend", trend)
+                summary_col2.metric(
+                    "RSI Status",
+                    rsi_status,
+                    None if pd.isna(latest_rsi)
+                    else f"{latest_rsi:.2f}",
+                )
+                summary_col3.metric(
+                    "Volatility",
+                    vol_class,
+                    None if pd.isna(latest_vol_pct)
+                    else f"{latest_vol_pct:.2f}%",
+                )
+
+                recommendation = calculate_recommendation(
+                    trend,
+                    rsi_status,
+                )
+
+                if recommendation == "Buy":
+                    box = st.success
+                elif recommendation == "Sell":
+                    box = st.error
+                else:
+                    box = st.info
+
+                box(
+                    f"### Final Recommendation: "
+                    f"{recommendation.upper()}\n\n"
+                    f"{recommendation_reason(recommendation)}"
+                )
+
+                st.caption(
+                    "This recommendation is based entirely on the "
+                    "classroom rules in the original notebook and "
+                    "should not be interpreted as investment advice."
+                )
+
+
+# ===========================================================================
+# PART 2: PORTFOLIO PERFORMANCE DASHBOARD
+# ===========================================================================
+
+else:
+
+    st.header("Part 2: Portfolio Performance Dashboard")
+
+    with st.sidebar:
+        benchmark_ticker = st.text_input(
+            "Benchmark ticker",
+            value=BENCHMARK_TICKER,
+        ).upper().strip()
+
+        portfolio_tickers = st.text_input(
+            "Portfolio tickers",
+            value=" ".join(DEFAULT_PORTFOLIO.keys()),
+            help="Enter ticker symbols separated by spaces.",
+        ).upper().split()
+
+        portfolio_tickers = list(dict.fromkeys(portfolio_tickers))
+
+        st.subheader("Portfolio weights")
+
+        portfolio = {}
+        for index, ticker in enumerate(portfolio_tickers):
+            default_weight = DEFAULT_PORTFOLIO.get(ticker, 0.10)
+            percentage = st.number_input(
+                f"{ticker} weight (%)",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(default_weight * 100),
+                step=1.0,
+                key=f"weight_{index}",
+            )
+            portfolio[ticker] = percentage / 100.0
+
+        total_weight = sum(portfolio.values())
+
+        st.write(f"**Total Weight:** {total_weight:.2f}")
+
+        if abs(total_weight - 1.0) > 0.0001:
+            st.warning("Portfolio weights should sum to 100%.")
+
+        end_date = datetime.datetime.now()
+        start_date = end_date - datetime.timedelta(days=365)
+
+    if not portfolio_tickers:
+        st.warning("Enter at least one portfolio ticker.")
+    elif not benchmark_ticker:
+        st.warning("Enter a benchmark ticker.")
+    elif abs(total_weight - 1.0) > 0.0001:
+        st.error(
+            "Adjust the portfolio weights so that the total "
+            "equals 100%."
+        )
+    else:
+        all_tickers = list(dict.fromkeys(
+            portfolio_tickers + [benchmark_ticker]
+        ))
+
+        with st.spinner(
+            f"Downloading one year of data for {all_tickers}..."
+        ):
+            historical_prices = download_multiple_close_prices(
+                all_tickers,
+                start=start_date.strftime("%Y-%m-%d"),
+                end=end_date.strftime("%Y-%m-%d"),
+            )
+
+        missing_tickers = [
+            ticker
+            for ticker in all_tickers
+            if ticker not in historical_prices.columns
+            or historical_prices[ticker].dropna().empty
+        ]
+
+        if historical_prices.empty:
+            st.error("Could not download historical market data.")
+        elif missing_tickers:
+            st.error(
+                "No usable price data was found for: "
+                + ", ".join(missing_tickers)
+            )
+        else:
+            portfolio_prices = historical_prices[
+                portfolio_tickers
+            ].dropna(how="all")
+
+            benchmark_price = historical_prices[
+                benchmark_ticker
+            ].dropna()
+
+            if portfolio_prices.empty or benchmark_price.empty:
+                st.error(
+                    "Insufficient price data is available for "
+                    "the selected portfolio."
+                )
+            else:
+                # -------------------------------------------------------
+                # Portfolio allocation
+                # -------------------------------------------------------
+
+                st.subheader("Portfolio Allocation")
+
+                allocation_data = pd.DataFrame(
+                    {
+                        "Ticker": list(portfolio.keys()),
+                        "Weight": [
+                            weight * 100
+                            for weight in portfolio.values()
+                        ],
+                    }
+                )
+
+                allocation_col1, allocation_col2 = st.columns([1, 2])
+
+                with allocation_col1:
+                    st.dataframe(
+                        allocation_data,
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+                    st.metric(
+                        "Total Weight",
+                        f"{total_weight:.2f}",
+                    )
+
+                with allocation_col2:
+                    fig, ax = plt.subplots(figsize=(7, 5))
+                    ax.pie(
+                        allocation_data["Weight"],
+                        labels=allocation_data["Ticker"],
+                        autopct="%1.1f%%",
+                        startangle=90,
+                        wedgeprops={"edgecolor": "white"},
+                    )
+                    ax.set_title("Portfolio Allocation")
+                    ax.axis("equal")
+                    st.pyplot(fig)
+                    plt.close(fig)
+
+                # -------------------------------------------------------
+                # Benchmark summary
+                # -------------------------------------------------------
+
+                st.subheader(
+                    f"Benchmark Selected: {benchmark_ticker}"
+                )
+
+                benchmark_col1, benchmark_col2, benchmark_col3 = (
+                    st.columns(3)
+                )
+                benchmark_col1.metric(
+                    "Start Date",
+                    benchmark_price.index[0].strftime("%Y-%m-%d"),
+                )
+                benchmark_col2.metric(
+                    "End Date",
+                    benchmark_price.index[-1].strftime("%Y-%m-%d"),
+                )
+                benchmark_col3.metric(
+                    "Latest Price",
+                    f"${benchmark_price.iloc[-1]:.2f}",
+                )
+
+                # -------------------------------------------------------
+                # Download and return preview
+                # -------------------------------------------------------
+
+                st.subheader("Historical Price Preview")
+                st.dataframe(
+                    portfolio_prices.head(),
+                    use_container_width=True,
+                )
+
+                st.subheader("Daily Return Preview")
+
+                daily_returns_all = (
+                    historical_prices[
+                        list(dict.fromkeys(
+                            portfolio_tickers + [benchmark_ticker]
+                        ))
+                    ]
+                    .pct_change()
+                    .dropna()
+                )
+
+                stock_returns = daily_returns_all[
+                    portfolio_tickers
+                ]
+
+                benchmark_returns = daily_returns_all[
+                    benchmark_ticker
+                ]
+
+                ordered_weights = [
+                    portfolio[ticker]
+                    for ticker in stock_returns.columns
+                ]
+
+                portfolio_returns = stock_returns.dot(
+                    ordered_weights
+                )
+
+                returns_df = stock_returns.copy()
+                returns_df["Portfolio"] = portfolio_returns
+                returns_df[
+                    f"Benchmark ({benchmark_ticker})"
+                ] = benchmark_returns
+
+                st.dataframe(
+                    returns_df.head(),
+                    use_container_width=True,
+                )
+
+                st.caption(
+                    f"Successfully calculated returns for "
+                    f"{len(returns_df)} trading days."
+                )
+
+                if len(returns_df) < 2:
+                    st.error(
+                        "There are not enough valid trading days "
+                        "to calculate portfolio performance."
+                    )
+                else:
+                    benchmark_column = (
+                        f"Benchmark ({benchmark_ticker})"
+                    )
+
+                    # ---------------------------------------------------
+                    # Performance metrics
+                    # ---------------------------------------------------
+
+                    portfolio_total_return = (
+                        (1 + returns_df["Portfolio"]).prod() - 1
+                    )
+                    benchmark_total_return = (
+                        (
+                            1
+                            + returns_df[benchmark_column]
+                        ).prod()
+                        - 1
+                    )
+
+                    relative_performance = (
+                        portfolio_total_return
+                        - benchmark_total_return
+                    )
+
+                    portfolio_ann_vol = (
+                        returns_df["Portfolio"].std()
+                        * np.sqrt(TRADING_DAYS)
+                    )
+                    benchmark_ann_vol = (
+                        returns_df[benchmark_column].std()
+                        * np.sqrt(TRADING_DAYS)
+                    )
+
+                    portfolio_ann_return = (
+                        (1 + portfolio_total_return)
+                        ** (TRADING_DAYS / len(returns_df))
+                        - 1
+                    )
+                    benchmark_ann_return = (
+                        (1 + benchmark_total_return)
+                        ** (TRADING_DAYS / len(returns_df))
+                        - 1
+                    )
+
+                    if portfolio_ann_vol == 0:
+                        portfolio_sharpe = np.nan
+                    else:
+                        portfolio_sharpe = (
+                            portfolio_ann_return
+                            / portfolio_ann_vol
+                        )
+
+                    if benchmark_ann_vol == 0:
+                        benchmark_sharpe = np.nan
+                    else:
+                        benchmark_sharpe = (
+                            benchmark_ann_return
+                            / benchmark_ann_vol
+                        )
+
+                    st.subheader(
+                        "Portfolio Performance Metrics"
+                    )
+
+                    metric_col1, metric_col2, metric_col3 = (
+                        st.columns(3)
+                    )
+
+                    metric_col1.metric(
+                        "Portfolio Total Return",
+                        f"{portfolio_total_return * 100:.2f}%",
+                    )
+                    metric_col2.metric(
+                        f"Benchmark Total Return "
+                        f"({benchmark_ticker})",
+                        f"{benchmark_total_return * 100:.2f}%",
+                    )
+                    metric_col3.metric(
+                        "Active Return",
+                        f"{relative_performance * 100:+.2f}%",
+                    )
+
+                    metric_col1, metric_col2 = st.columns(2)
+                    metric_col1.metric(
+                        "Portfolio Annualized Volatility",
+                        f"{portfolio_ann_vol * 100:.2f}%",
+                    )
+                    metric_col2.metric(
+                        f"Benchmark Annualized Volatility "
+                        f"({benchmark_ticker})",
+                        f"{benchmark_ann_vol * 100:.2f}%",
+                    )
+
+                    metric_col1, metric_col2 = st.columns(2)
+                    metric_col1.metric(
+                        "Portfolio Sharpe Ratio",
+                        "N/A"
+                        if pd.isna(portfolio_sharpe)
+                        else f"{portfolio_sharpe:.2f}",
+                        help="Calculated assuming a risk-free rate of 0%",
+                    )
+                    metric_col2.metric(
+                        "Benchmark Sharpe Ratio",
+                        "N/A"
+                        if pd.isna(benchmark_sharpe)
+                        else f"{benchmark_sharpe:.2f}",
+                        help="Calculated assuming a risk-free rate of 0%",
+                    )
+
+                    # ---------------------------------------------------
+                    # Cumulative performance chart
+                    # ---------------------------------------------------
+
+                    st.subheader(
+                        "Cumulative Portfolio Performance "
+                        f"vs {benchmark_ticker}"
+                    )
+
+                    cumulative_returns = (
+                        (1 + returns_df).cumprod() - 1
+                    )
+
+                    fig, ax = plt.subplots(figsize=(12, 6))
+                    ax.plot(
+                        cumulative_returns.index,
+                        cumulative_returns["Portfolio"] * 100,
+                        label="My Weighted Portfolio",
+                        color="blue",
+                        linewidth=2,
+                    )
+                    ax.plot(
+                        cumulative_returns.index,
+                        cumulative_returns[benchmark_column] * 100,
+                        label=f"Benchmark ({benchmark_ticker})",
+                        color="red",
+                        linestyle="--",
+                        linewidth=2,
+                    )
+                    ax.set_title(
+                        "Cumulative Portfolio Performance vs "
+                        "Benchmark (1-Year)",
+                        fontsize=14,
+                    )
+                    ax.set_ylabel("Cumulative Return (%)")
+                    ax.set_xlabel("Date")
+                    ax.legend(fontsize=11)
+                    ax.grid(
+                        True,
+                        linestyle="--",
+                        alpha=0.5,
+                    )
+                    plt.tight_layout()
+                    st.pyplot(fig)
+                    plt.close(fig)
+
+                    # ---------------------------------------------------
+                    # Structural comparative summary
+                    # ---------------------------------------------------
+
+                    st.subheader(
+                        "Performance Comparison Summary"
+                    )
+
+                    vol_diff = (
+                        portfolio_ann_vol
+                        - benchmark_ann_vol
+                    )
+                    sharpe_diff = (
+                        portfolio_sharpe
+                        - benchmark_sharpe
+                        if not (
+                            pd.isna(portfolio_sharpe)
+                            or pd.isna(benchmark_sharpe)
+                        )
+                        else np.nan
+                    )
+
+                    summary_col1, summary_col2, summary_col3 = (
+                        st.columns(3)
+                    )
+                    summary_col1.metric(
+                        "Active Return",
+                        f"{relative_performance * 100:+.2f}%",
+                    )
+                    summary_col2.metric(
+                        "Volatility Premium",
+                        f"{vol_diff * 100:+.2f}%",
+                    )
+                    summary_col3.metric(
+                        "Sharpe Ratio Difference",
+                        "N/A"
+                        if pd.isna(sharpe_diff)
+                        else f"{sharpe_diff:+.2f}",
+                    )
+
+                    # ---------------------------------------------------
+                    # Interpretation
+                    # ---------------------------------------------------
+
+                    st.subheader(
+                        "Portfolio Performance Interpretation"
+                    )
+
+                    st.markdown("### 1. Absolute Performance")
+
+                    if (
+                        portfolio_total_return
+                        > benchmark_total_return
+                    ):
+                        st.success(
+                            f"The portfolio generated a total return "
+                            f"of {portfolio_total_return * 100:.2f}% "
+                            f"and outperformed "
+                            f"{benchmark_ticker} "
+                            f"({benchmark_total_return * 100:.2f}%) "
+                            f"by "
+                            f"{relative_performance * 100:+.2f}%."
+                        )
+                    else:
+                        st.error(
+                            f"The portfolio generated a total return "
+                            f"of {portfolio_total_return * 100:.2f}% "
+                            f"and underperformed "
+                            f"{benchmark_ticker} "
+                            f"({benchmark_total_return * 100:.2f}%) "
+                            f"by "
+                            f"{relative_performance * 100:+.2f}%."
+                        )
+
+                    st.markdown("### 2. Volatility and Risk Profile")
+
+                    st.write(
+                        f"- **Portfolio Volatility:** "
+                        f"{portfolio_ann_vol * 100:.2f}%"
+                    )
+                    st.write(
+                        f"- **Benchmark Volatility:** "
+                        f"{benchmark_ann_vol * 100:.2f}%"
+                    )
+
+                    if vol_diff > 0:
+                        st.info(
+                            f"The portfolio was "
+                            f"{vol_diff * 100:.2f}% more volatile "
+                            f"than the market benchmark."
+                        )
+                    else:
+                        st.success(
+                            f"The portfolio had "
+                            f"{abs(vol_diff) * 100:.2f}% less "
+                            f"volatility than the market benchmark."
+                        )
+
+                    st.markdown(
+                        "### 3. Risk-Adjusted Efficiency"
+                    )
+
+                    st.write(
+                        f"- **Portfolio Sharpe Ratio:** "
+                        f"{portfolio_sharpe:.2f}"
+                        if not pd.isna(portfolio_sharpe)
+                        else "- **Portfolio Sharpe Ratio:** N/A"
+                    )
+                    st.write(
+                        f"- **Benchmark Sharpe Ratio:** "
+                        f"{benchmark_sharpe:.2f}"
+                        if not pd.isna(benchmark_sharpe)
+                        else "- **Benchmark Sharpe Ratio:** N/A"
+                    )
+
+                    if (
+                        not pd.isna(portfolio_sharpe)
+                        and not pd.isna(benchmark_sharpe)
+                        and portfolio_sharpe > benchmark_sharpe
+                    ):
+                        st.success(
+                            "The portfolio achieved a higher Sharpe "
+                            "ratio, indicating superior efficiency "
+                            "in generating return per unit of risk."
+                        )
+                    elif (
+                        not pd.isna(portfolio_sharpe)
+                        and not pd.isna(benchmark_sharpe)
+                    ):
+                        st.warning(
+                            "The portfolio achieved a lower Sharpe "
+                            "ratio, meaning it was less efficient "
+                            f"than a simple passive investment "
+                            f"in {benchmark_ticker}."
+                        )
+
+                    # ---------------------------------------------------
+                    # Final verdict
+                    # ---------------------------------------------------
+
+                    st.subheader("Final Verdict")
+
+                    if (
+                        portfolio_total_return
+                        > benchmark_total_return
+                        and not pd.isna(portfolio_sharpe)
+                        and not pd.isna(benchmark_sharpe)
+                        and portfolio_sharpe > benchmark_sharpe
+                    ):
+                        st.success(
+                            "The portfolio beat the benchmark on "
+                            "both absolute return and "
+                            "risk-adjusted efficiency."
+                        )
+                    elif (
+                        portfolio_total_return
+                        > benchmark_total_return
+                    ):
+                        st.info(
+                            "The portfolio performed better on an "
+                            "absolute return basis, but may have "
+                            "required taking on disproportionate "
+                            "volatility."
+                        )
+                    else:
+                        st.warning(
+                            f"The portfolio did not perform better "
+                            f"than {benchmark_ticker}. A simple "
+                            "investment in the benchmark may have "
+                            "provided more favorable historical "
+                            "returns and risk management."
+                        )
