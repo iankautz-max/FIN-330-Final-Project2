@@ -10,7 +10,7 @@ Final Project: Stock Trend Analysis and Portfolio Performance Dashboard Using Py
 
 Part 1: Individual Stock Analysis
 """
-
+python -m pip install -r requirements.txt
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
